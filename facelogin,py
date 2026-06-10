@@ -1,0 +1,312 @@
+import cv2
+import numpy as np
+import os
+import pickle
+import time
+from datetime import datetime
+
+DATA_FILE    = r'C:\Users\smara\face_data.pkl'
+THRESHOLD    = 0.55
+REGISTER_KEY = 'r'
+LOGIN_KEY    = 'l'
+QUIT_KEY     = 'q'
+
+def load_faces():
+    if os.path.exists(DATA_FILE):
+        with open(DATA_FILE, 'rb') as f:
+            return pickle.load(f)
+    return {}
+
+def save_faces(faces):
+    with open(DATA_FILE, 'wb') as f:
+        pickle.dump(faces, f)
+
+face_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+)
+eye_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + 'haarcascade_eye.xml'
+)
+
+recognizer = cv2.face.LBPHFaceRecognizer_create()
+
+cap        = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+faces_db   = load_faces()
+mode       = "STANDBY"
+message    = "Press R to Register  |  L to Login"
+msg_color  = (0, 255, 180)
+msg_time   = time.time()
+
+reg_samples   = []
+reg_name      = ""
+reg_countdown = 0
+reg_start     = 0
+MAX_SAMPLES   = 30
+
+login_attempts  = 0
+login_success   = False
+login_user      = ""
+login_flash     = 0
+access_denied   = False
+denied_flash    = 0
+
+def preprocess_face(face_roi):
+    resized   = cv2.resize(face_roi, (200, 200))
+    gray      = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+    equalized = cv2.equalizeHist(gray)
+    return equalized
+
+def train_recognizer(faces_db):
+    if not faces_db:
+        return False
+    labels  = []
+    samples = []
+    label_map = {}
+    for idx, (name, data) in enumerate(faces_db.items()):
+        label_map[idx] = name
+        for sample in data['samples']:
+            samples.append(sample)
+            labels.append(idx)
+    recognizer.train(samples, np.array(labels))
+    return label_map
+
+def draw_corner_box(frame, x, y, w, h, color, thickness=2, corner_len=20):
+    cv2.line(frame, (x, y), (x + corner_len, y), color, thickness)
+    cv2.line(frame, (x, y), (x, y + corner_len), color, thickness)
+    cv2.line(frame, (x+w, y), (x+w - corner_len, y), color, thickness)
+    cv2.line(frame, (x+w, y), (x+w, y + corner_len), color, thickness)
+    cv2.line(frame, (x, y+h), (x + corner_len, y+h), color, thickness)
+    cv2.line(frame, (x, y+h), (x, y+h - corner_len), color, thickness)
+    cv2.line(frame, (x+w, y+h), (x+w - corner_len, y+h), color, thickness)
+    cv2.line(frame, (x+w, y+h), (x+w, y+h - corner_len), color, thickness)
+
+def draw_progress_bar(frame, x, y, w, h, progress, color):
+    cv2.rectangle(frame, (x, y), (x+w, y+h), (40, 40, 40), -1)
+    cv2.rectangle(frame, (x, y), (x + int(w * progress), y+h), color, -1)
+    cv2.rectangle(frame, (x, y), (x+w, y+h), (100, 100, 100), 1)
+    pct = int(progress * 100)
+    cv2.putText(frame, f"{pct}%", (x + w//2 - 15, y + h - 4),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
+
+def draw_hud(frame, mode, message, msg_color, faces_db,
+             login_success, login_user, login_flash,
+             access_denied, denied_flash):
+    h, w = frame.shape[:2]
+
+
+    cv2.rectangle(frame, (0, 0), (w, 55), (10, 10, 10), -1)
+    cv2.putText(frame, "MysticMotion - Face Login", (10, 35),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 220, 0), 2)
+
+   
+    mode_colors = {
+        "STANDBY":     (100, 100, 100),
+        "REGISTERING": (0, 200, 255),
+        "LOGIN":       (0, 255, 150),
+    }
+    mc = mode_colors.get(mode, (100, 100, 100))
+    cv2.rectangle(frame, (w - 160, 10), (w - 10, 45), mc, -1)
+    cv2.putText(frame, mode, (w - 150, 34),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
+
+    
+    cv2.rectangle(frame, (0, h - 50), (w, h), (10, 10, 10), -1)
+    cv2.putText(frame, message, (10, h - 18),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, msg_color, 1)
+
+    
+    cv2.rectangle(frame, (w - 200, 55), (w, 200), (15, 15, 15), -1)
+    cv2.putText(frame, "REGISTERED USERS", (w - 195, 75),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 255, 180), 1)
+    cv2.line(frame, (w - 200, 80), (w, 80), (40, 40, 40), 1)
+
+    if faces_db:
+        for i, name in enumerate(faces_db.keys()):
+            cv2.putText(frame, f"• {name}", (w - 190, 100 + i * 22),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1)
+    else:
+        cv2.putText(frame, "No users yet", (w - 185, 100),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (80, 80, 80), 1)
+
+    
+    if login_success and login_flash > 0:
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, 0), (w, h), (0, 60, 0), -1)
+        cv2.addWeighted(overlay, login_flash * 0.4, frame, 1, 0, frame)
+        cv2.putText(frame, "ACCESS GRANTED", (w//2 - 160, h//2 - 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 100), 4)
+        cv2.putText(frame, f"Welcome, {login_user}!", (w//2 - 130, h//2 + 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 180), 2)
+
+    
+    if access_denied and denied_flash > 0:
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, 0), (w, h), (60, 0, 0), -1)
+        cv2.addWeighted(overlay, denied_flash * 0.4, frame, 1, 0, frame)
+        cv2.putText(frame, "ACCESS DENIED", (w//2 - 150, h//2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 255), 4)
+
+    return frame
+
+
+label_map    = train_recognizer(faces_db) if faces_db else {}
+input_name   = ""
+typing_mode  = False
+
+while cap.isOpened():
+    ret, frame = cap.read()
+    if not ret:
+        continue
+
+    frame     = cv2.flip(frame, 1)
+    fh, fw    = frame.shape[:2]
+    gray      = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    eq_gray   = cv2.equalizeHist(gray)
+
+    detected  = face_cascade.detectMultiScale(eq_gray, 1.1, 5, minSize=(100, 100))
+
+    now = time.time()
+
+    
+    login_flash  = max(0, login_flash  - 0.03)
+    denied_flash = max(0, denied_flash - 0.03)
+    if login_flash == 0:
+        login_success = False
+    if denied_flash == 0:
+        access_denied = False
+
+    for (x, y, w, h) in detected:
+        face_roi = frame[y:y+h, x:x+w]
+        processed = preprocess_face(face_roi)
+
+        if mode == "REGISTERING" and reg_name:
+           
+            elapsed  = now - reg_start
+            progress = len(reg_samples) / MAX_SAMPLES
+
+            
+            if progress < 0.5:
+                box_color = (0, 200, 255)
+            elif progress < 0.9:
+                box_color = (0, 255, 150)
+            else:
+                box_color = (0, 255, 0)
+
+            draw_corner_box(frame, x, y, w, h, box_color, 3)
+            draw_progress_bar(frame, x, y + h + 10, w, 16, progress, box_color)
+
+            if len(reg_samples) < MAX_SAMPLES:
+                reg_samples.append(processed)
+                message   = f"Collecting face data... {len(reg_samples)}/{MAX_SAMPLES}"
+                msg_color = (0, 200, 255)
+            else:
+                
+                faces_db[reg_name] = {
+                    'samples':    reg_samples,
+                    'registered': datetime.now().strftime("%Y-%m-%d %H:%M")
+                }
+                save_faces(faces_db)
+                label_map  = train_recognizer(faces_db)
+                message    = f"✓ {reg_name} registered successfully!"
+                msg_color  = (0, 255, 150)
+                mode       = "STANDBY"
+                reg_samples = []
+                reg_name    = ""
+
+        elif mode == "LOGIN":
+            if label_map:
+                try:
+                    label, confidence = recognizer.predict(processed)
+                    normalized = confidence / 100.0
+
+                    if normalized < THRESHOLD:
+                        name      = label_map[label]
+                        box_color = (0, 255, 100)
+                        draw_corner_box(frame, x, y, w, h, box_color, 3)
+                        cv2.putText(frame, f"{name}", (x, y - 30),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, box_color, 2)
+                        cv2.putText(frame, f"Match: {int((1-normalized)*100)}%",
+                                    (x, y - 10),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, box_color, 1)
+
+                        if not login_success:
+                            login_success = True
+                            login_user    = name
+                            login_flash   = 1.0
+                            message       = f"Welcome back, {name}!"
+                            msg_color     = (0, 255, 150)
+                            mode          = "STANDBY"
+
+                    else:
+                        box_color = (0, 0, 255)
+                        draw_corner_box(frame, x, y, w, h, box_color, 3)
+                        cv2.putText(frame, "Unknown", (x, y - 10),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, box_color, 2)
+                        login_attempts += 1
+                        if login_attempts > 30:
+                            access_denied  = True
+                            denied_flash   = 1.0
+                            login_attempts = 0
+                            message        = "Access denied — face not recognized!"
+                            msg_color      = (0, 0, 255)
+                            mode           = "STANDBY"
+                except:
+                    draw_corner_box(frame, x, y, w, h, (100, 100, 100), 2)
+            else:
+                draw_corner_box(frame, x, y, w, h, (100, 100, 100), 2)
+                message   = "No users registered yet! Press R first."
+                msg_color = (0, 100, 255)
+
+        else:
+            draw_corner_box(frame, x, y, w, h, (80, 80, 80), 1)
+
+
+    if typing_mode:
+        cv2.rectangle(frame, (fw//2 - 200, fh//2 - 50),
+                      (fw//2 + 200, fh//2 + 50), (20, 20, 20), -1)
+        cv2.rectangle(frame, (fw//2 - 200, fh//2 - 50),
+                      (fw//2 + 200, fh//2 + 50), (0, 255, 180), 2)
+        cv2.putText(frame, "Enter your name:", (fw//2 - 90, fh//2 - 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (150, 150, 150), 1)
+        cv2.putText(frame, input_name + "|", (fw//2 - 80, fh//2 + 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 180), 2)
+
+    frame = draw_hud(frame, mode, message, msg_color, faces_db,
+                     login_success, login_user, login_flash,
+                     access_denied, denied_flash)
+
+    cv2.imshow("MysticMotion - Face Login", frame)
+
+    key = cv2.waitKey(1) & 0xFF
+
+    if typing_mode:
+        if key == 13:  
+            if input_name.strip():
+                reg_name    = input_name.strip()
+                reg_samples = []
+                reg_start   = now
+                mode        = "REGISTERING"
+                message     = f"Registering {reg_name} — look at the camera!"
+                msg_color   = (0, 200, 255)
+            typing_mode = False
+            input_name  = ""
+        elif key == 8:  
+            input_name = input_name[:-1]
+        elif 32 <= key <= 126:
+            input_name += chr(key)
+    else:
+        if key == ord(REGISTER_KEY):
+            typing_mode = True
+            input_name  = ""
+            message     = "Type your name and press Enter"
+            msg_color   = (0, 200, 255)
+        elif key == ord(LOGIN_KEY):
+            mode           = "LOGIN"
+            login_attempts = 0
+            message        = "Looking for your face..."
+            msg_color      = (0, 255, 180)
+        elif key == ord(QUIT_KEY):
+            break
+
+cap.release()
+cv2.destroyAllWindows()
